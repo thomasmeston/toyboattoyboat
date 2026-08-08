@@ -15,6 +15,7 @@ import { SoloSocket } from './SoloSocket.js';
 import { bindMobileControls, releaseMobileKeys } from './MobileControls.js';
 import { applyTouchUiClass, detectTouchUi } from './mobileDetect.js';
 import {
+  buildDuckAvoids,
   buildMapWorld,
   disposeObject3D,
   listDuckCourseTargetIds,
@@ -30,6 +31,14 @@ const POKE_ANIM_SEC = 0.42;
 /** px — finger must move this far before a touch becomes camera orbit (not poke) */
 const TOUCH_ORBIT_SLOP = 12;
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 export class Game {
   constructor() {
     this.isTouchUi = detectTouchUi();
@@ -41,6 +50,7 @@ export class Game {
     this.activeCameraMode = 'follow'; // 'follow' | 'followBoat' | 'overview'
     this._cameraModes = ['follow', 'followBoat', 'overview'];
     this.playMode = 'solo'; // 'solo' | 'multiplayer'
+    this._chatLines = [];
     this.menuOpen = false;
     this.devMode = null;
     this.selectedMapId = this.loadSavedMapId();
@@ -93,6 +103,7 @@ export class Game {
       characterType: 'boy',
       boatType: 'standard',
       boatColor: '#c4a574',
+      sailColor: '#f4efe4',
       flagColor: '#baffc9',
       flagSymbol: 'star',
       clothesColor: '#3d6fb8',
@@ -116,6 +127,9 @@ export class Game {
     this.courseCatalog = [];
     this.activeCourse = null; // { courseId, ringOrder, nextIndex, startedAtMs }
     this._courseNextRingId = null;
+    this.pendingInvite = null; // { inviteId, fromId, fromName, courseId, courseName }
+    this.activeRace = null; // { raceId, courseId, name, ringOrder, startedAtMs, standings, totalRings }
+    this._courseWinTimer = null;
     this._splashRipples = [];
     this._scorePopups = []; // floating +points CSS2D labels
 
@@ -130,6 +144,7 @@ export class Game {
     this.initNetwork();
     this.bindUI();
     this._menuPreviews = startMenuPreviews({ useStaticBoats: this.isTouchUi });
+    this.syncMenuBoatColors();
     bindMobileControls(this);
 
     // Start loop
@@ -220,6 +235,12 @@ export class Game {
 
     this.music?.setForMap(map);
     this.syncMapSelectorUI();
+  }
+
+  /** Keep ducks swimming around islands / fountain solids from the current map + obstacles. */
+  syncDuckAvoids(obstacles = []) {
+    if (!this.mapWorld) return;
+    this.mapWorld.userData.duckAvoids = buildDuckAvoids(this.map, obstacles);
   }
 
   /** Pause subtitle uses the official map name. */
@@ -476,6 +497,8 @@ export class Game {
     const mpPanel = document.getElementById('multiplayer-mode-panel');
     if (soloPanel) soloPanel.hidden = this.playMode !== 'solo';
     if (mpPanel) mpPanel.hidden = this.playMode !== 'multiplayer';
+    document.body.classList.toggle('is-multiplayer', this.playMode === 'multiplayer');
+    this.syncChatVisibility();
   }
 
   resolveServerUrl() {
@@ -571,6 +594,7 @@ export class Game {
       }
 
       this.clearWindSock();
+      this.syncDuckAvoids(data.obstacles || []);
 
       Promise.all(
         (data.obstacles || []).map(async (obs) => {
@@ -749,19 +773,137 @@ export class Game {
         clearTimeout(this._scoreToastTimer);
         this._scoreToastTimer = setTimeout(() => toast.classList.remove('visible'), 2200);
       }
+      this.showCourseWin(this.customization?.playerName || 'You');
       this.populateCourseSelect(this.courseCatalog);
     });
 
     s.on('courseAbandoned', () => {
       this.activeCourse = null;
+      this.activeRace = null;
       this._courseNextRingId = null;
       this.clearDuckCourseMarks();
       this.setCourseUiActive(false);
       this.setCourseStatus('');
+      this.renderRaceHud();
     });
 
     s.on('courseError', (data) => {
       this.setCourseStatus(data.message || 'Course unavailable');
+    });
+
+    s.on('courseInviteOffer', (data) => {
+      if (this.menuOpen || this.activeRace || this.activeCourse) {
+        this.socket?.emit('declineCourseInvite', { inviteId: data.inviteId });
+        return;
+      }
+      this.pendingInvite = {
+        inviteId: data.inviteId,
+        fromId: data.fromId,
+        fromName: data.fromName || 'A sailor',
+        courseId: data.courseId,
+        courseName: data.courseName || 'a course',
+      };
+      this.showCourseInvitePrompt(true);
+    });
+
+    s.on('courseInviteExpired', () => {
+      this.pendingInvite = null;
+      this.showCourseInvitePrompt(false);
+    });
+
+    s.on('raceStarted', (data) => {
+      this.pendingInvite = null;
+      this.showCourseInvitePrompt(false);
+      this.activeRace = {
+        raceId: data.raceId,
+        courseId: data.courseId,
+        name: data.name,
+        ringOrder: data.ringOrder || [],
+        startedAtMs: performance.now(),
+        standings: (data.entrants || []).map((e, i) => ({
+          id: e.id,
+          name: e.name,
+          isBot: e.isBot,
+          nextIndex: 0,
+          finishedAtMs: null,
+          place: i + 1,
+        })),
+        totalRings: data.ringOrder?.length || 0,
+        localNextIndex: 0,
+      };
+      this._courseNextRingId = data.nextRingId;
+      this.activeCourse = {
+        courseId: data.courseId,
+        ringOrder: data.ringOrder || [],
+        nextIndex: 0,
+        startedAtMs: performance.now(),
+        medalTimes: data.medalTimes,
+        targetKind: 'rings',
+        collected: new Set(),
+        name: data.name,
+        mode: 'race',
+      };
+      this.setCourseUiActive(true);
+      this.setCourseStatus(`${data.name} — race!`);
+      this.renderRaceHud();
+    });
+
+    s.on('raceProgress', (data) => {
+      if (!this.activeRace || data.raceId !== this.activeRace.raceId) return;
+      this.activeRace.standings = data.standings || [];
+      this.activeRace.totalRings = data.totalRings ?? this.activeRace.totalRings;
+      this.activeRace.localNextIndex = data.localNextIndex ?? this.activeRace.localNextIndex;
+      this._courseNextRingId = data.nextRingId;
+      if (this.activeCourse) {
+        this.activeCourse.nextIndex = data.localNextIndex ?? this.activeCourse.nextIndex;
+      }
+      this.renderRaceHud();
+      // Backup: celebrate as soon as local is finished in 1st (before raceFinished).
+      const me = (data.standings || []).find((r) => r.id === this.localId);
+      if (
+        me?.finishedAtMs != null
+        && me.place === 1
+        && this._raceWinShownFor !== data.raceId
+      ) {
+        this._raceWinShownFor = data.raceId;
+        this.showCourseWin(me.name || this.customization?.playerName || 'You');
+      }
+    });
+
+    s.on('raceFinished', (data) => {
+      this.activeRace = null;
+      this.activeCourse = null;
+      this._courseNextRingId = null;
+      this.setCourseUiActive(false);
+      this.renderRaceHud(); // hides #race-hud
+      const standings = data.standings || [];
+      const me = standings.find((r) => r.id === this.localId);
+      const place = me?.place;
+      const placeLabel = place === 1 ? '1st' : place === 2 ? '2nd' : place === 3 ? '3rd' : place ? `${place}th` : 'Done';
+      const timeMs = me?.finishedAtMs;
+      const secs = timeMs != null ? (timeMs / 1000).toFixed(1) : null;
+      const status = secs != null
+        ? `${data.name || 'Race'}: ${placeLabel} · ${secs}s`
+        : `${data.name || 'Race'} over · ${placeLabel}`;
+      this.setCourseStatus(status);
+      const alreadyWon = data.raceId != null && this._raceWinShownFor === data.raceId;
+      this._raceWinShownFor = null;
+      if (place === 1 && !alreadyWon) {
+        const winName = me?.name || this.customization?.playerName || 'You';
+        this.showCourseWin(winName);
+      } else if (place !== 1) {
+        const toast = document.getElementById('score-toast');
+        if (toast) {
+          toast.textContent = status;
+          toast.classList.add('visible');
+          clearTimeout(this._scoreToastTimer);
+          this._scoreToastTimer = setTimeout(() => toast.classList.remove('visible'), 2400);
+        }
+      }
+      if (data.courseId && timeMs != null) {
+        this.recordCourseBest(data.courseId, timeMs);
+        this.populateCourseSelect(this.courseCatalog);
+      }
     });
 
     s.on('playerMoved', (data) => {
@@ -796,6 +938,10 @@ export class Game {
       delete this.playerState[data.id];
       delete this.boatsData[data.id];
     });
+
+    s.on('chatMessage', (data) => {
+      this.appendChatMessage(data);
+    });
   }
 
   async spawnPlayerVisuals(id, angle, boatData) {
@@ -810,6 +956,7 @@ export class Game {
       custom.boatColor,
       custom.flagColor,
       custom.flagSymbol,
+      custom.sailColor || '#f4efe4',
     );
     boatMesh.position.set(boatData.x, 0, boatData.y);
     boatMesh.rotation.y = boatData.angle;
@@ -997,14 +1144,21 @@ export class Game {
 
     // 4. Color pickers
     const boatColorEl = document.getElementById('boat-color');
+    const sailColorEl = document.getElementById('sail-color');
     const flagColorEl = document.getElementById('flag-color');
     const clothesColorEl = document.getElementById('clothes-color');
     const clothesAccentEl = document.getElementById('clothes-accent');
     boatColorEl?.addEventListener('input', (e) => {
       this.customization.boatColor = e.target.value;
+      this.syncMenuBoatColors();
+    });
+    sailColorEl?.addEventListener('input', (e) => {
+      this.customization.sailColor = e.target.value;
+      this.syncMenuBoatColors();
     });
     flagColorEl?.addEventListener('input', (e) => {
       this.customization.flagColor = e.target.value;
+      this.syncMenuBoatColors();
     });
     clothesColorEl?.addEventListener('input', (e) => {
       this.customization.clothesColor = e.target.value;
@@ -1013,6 +1167,7 @@ export class Game {
       this.customization.clothesAccent = e.target.value;
     });
     if (boatColorEl) this.customization.boatColor = boatColorEl.value;
+    if (sailColorEl) this.customization.sailColor = sailColorEl.value;
     if (flagColorEl) this.customization.flagColor = flagColorEl.value;
     if (clothesColorEl) this.customization.clothesColor = clothesColorEl.value;
     if (clothesAccentEl) this.customization.clothesAccent = clothesAccentEl.value;
@@ -1024,6 +1179,7 @@ export class Game {
         const el = e.currentTarget;
         el.classList.add('active');
         this.customization.flagSymbol = el.dataset.symbol;
+        this.syncMenuBoatColors();
       });
     });
 
@@ -1126,6 +1282,7 @@ export class Game {
 
       document.getElementById('start-screen').classList.remove('active');
       document.getElementById('hud').classList.add('active');
+      this.syncChatVisibility();
 
       // Pause (don't destroy) lobby WebGL previews — recreating them blanks the game canvas
       this._menuPreviews?.pause();
@@ -1160,8 +1317,10 @@ export class Game {
     // Escape menu: mute + volume + map switch
     this.bindEscapeMenu();
     this.bindMapSelectors();
+    this.bindChatUi();
 
-    // 9. Keys: A/D rim walk, Space poke, E lasso, V camera, Esc menu, ~ dev mode
+    // 9. Keys: A/D rim walk, Space poke, E lasso, V camera, Esc menu, ~ / Enter chat
+
     window.addEventListener('keydown', (e) => {
       // Backquote / ~ toggles Dev Mode from anywhere (including setup screen)
       if (e.key === '`' || e.key === '~' || e.code === 'Backquote') {
@@ -1174,6 +1333,10 @@ export class Game {
 
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (this.isChatFocused()) {
+          this.blurChat();
+          return;
+        }
         if (this.devMode?.open) {
           this.devMode.setOpen(false);
           return;
@@ -1184,6 +1347,12 @@ export class Game {
 
       if (this.menuOpen || this.devMode?.open) return;
       if (e.target.matches('input, textarea, select')) return;
+
+      if (e.key === 'Enter' && this.getPlayMode() === 'multiplayer') {
+        e.preventDefault();
+        if (!e.repeat) this.focusChat();
+        return;
+      }
 
       if (e.key === 'a' || e.key === 'A' || e.key === 'ArrowLeft' || e.key === 'Left') {
         if (e.key === 'ArrowLeft' || e.key === 'Left') e.preventDefault();
@@ -1198,6 +1367,12 @@ export class Game {
         if (!e.repeat) this.emitLassoBoat();
       } else if (e.key === 'v' || e.key === 'V') {
         this.cycleCameraMode();
+      } else if ((e.key === 'y' || e.key === 'Y') && this.pendingInvite) {
+        e.preventDefault();
+        if (!e.repeat) this.acceptCourseInvite();
+      } else if ((e.key === 'n' || e.key === 'N') && this.pendingInvite) {
+        e.preventDefault();
+        if (!e.repeat) this.declineCourseInvite();
       }
     });
 
@@ -1214,7 +1389,7 @@ export class Game {
     // Touch (gated): tap = poke, one-finger drag = orbit, pinch = zoom
     const isUiTarget = (target) =>
       !!target?.closest?.(
-        'button, input, select, textarea, a, label, #mobile-controls, #sink-screen, #start-screen, #escape-menu, #dev-panel',
+        'button, input, select, textarea, a, label, #mobile-controls, #sink-screen, #start-screen, #escape-menu, #dev-panel, #multiplayer-chat',
       );
 
     const applyOrbitDelta = (dx, dy) => {
@@ -1486,6 +1661,13 @@ export class Game {
       this.socket?.emit('abandonCourse');
     });
 
+    document.getElementById('btn-invite-accept')?.addEventListener('click', () => {
+      this.acceptCourseInvite();
+    });
+    document.getElementById('btn-invite-decline')?.addEventListener('click', () => {
+      this.declineCourseInvite();
+    });
+
     document.getElementById('btn-change-map')?.addEventListener('click', () => {
       const sel = document.getElementById('escape-map-select');
       const mapId = normalizeMapId(sel?.value);
@@ -1547,6 +1729,8 @@ export class Game {
     document.getElementById('sink-screen')?.classList.remove('active');
     document.getElementById('hud')?.classList.remove('active');
     document.getElementById('start-screen')?.classList.add('active');
+    this.clearChat();
+    this.syncChatVisibility();
 
     this.keys.left = false;
     this.keys.right = false;
@@ -1583,6 +1767,17 @@ export class Game {
     } else {
       this._menuPreviews = startMenuPreviews({ useStaticBoats: this.isTouchUi });
     }
+    this.syncMenuBoatColors();
+  }
+
+  /** Push hull / sail / flag picks into live WebGL boat cards. */
+  syncMenuBoatColors() {
+    this._menuPreviews?.setBoatColors?.({
+      hull: this.customization.boatColor,
+      sail: this.customization.sailColor,
+      flag: this.customization.flagColor,
+      symbol: this.customization.flagSymbol,
+    });
   }
 
   setMenuOpen(open) {
@@ -1614,8 +1809,19 @@ export class Game {
     this._hasCursorAim = Boolean(hit);
   }
 
+  /** Walk up from a mesh to the duck / duckling / mom group, if any. */
+  findDuckRoot(obj) {
+    let o = obj;
+    while (o && o !== this.mapWorld) {
+      const kind = o.userData?.kind;
+      if (kind === 'duck' || kind === 'duckMom' || kind === 'duckling') return o;
+      o = o.parent;
+    }
+    return null;
+  }
+
   /**
-   * Poke only when the stick tip / cursor ray hits the local boat mesh.
+   * Poke when the stick tip / cursor ray hits the local boat or a duck.
    * Misses (water, scenery) do nothing.
    */
   emitPokeBoat(clientX = null, clientY = null) {
@@ -1625,18 +1831,66 @@ export class Game {
     this._cursorClient.y = y;
     this.updateCursorAim();
 
-    const boatMesh = this.localId ? this.boatMeshes[this.localId] : null;
-    if (!boatMesh) return;
-
     this._pointerNdc.x = (x / window.innerWidth) * 2 - 1;
     this._pointerNdc.y = -(y / window.innerHeight) * 2 + 1;
     this.raycaster.setFromCamera(this._pointerNdc, this.camera);
-    const hits = this.raycaster.intersectObject(boatMesh, true);
-    if (!hits.length) return;
 
-    this.socket.emit('pokeBoat', {
-      hitX: hits[0].point.x,
-      hitY: hits[0].point.z,
+    const boatMesh = this.localId ? this.boatMeshes[this.localId] : null;
+    const boatHit = boatMesh ? this.raycaster.intersectObject(boatMesh, true)[0] : null;
+
+    let duckHit = null;
+    if (this.mapWorld) {
+      const worldHits = this.raycaster.intersectObject(this.mapWorld, true);
+      for (const hit of worldHits) {
+        const duck = this.findDuckRoot(hit.object);
+        if (duck) {
+          duckHit = { hit, duck };
+          break;
+        }
+      }
+    }
+
+    if (boatHit && duckHit) {
+      if (boatHit.distance <= duckHit.hit.distance) {
+        this.socket.emit('pokeBoat', {
+          hitX: boatHit.point.x,
+          hitY: boatHit.point.z,
+        });
+        return;
+      }
+      this.pokeDuck(duckHit.duck);
+      return;
+    }
+    if (boatHit) {
+      this.socket.emit('pokeBoat', {
+        hitX: boatHit.point.x,
+        hitY: boatHit.point.z,
+      });
+      return;
+    }
+    if (duckHit) this.pokeDuck(duckHit.duck);
+  }
+
+  /** Stick-poke a duck: swing SFX, quack, and floating "Quack!" label. */
+  pokeDuck(duck) {
+    if (!duck) return;
+    const now = performance.now();
+    if (duck.userData.lastPokeAt && now - duck.userData.lastPokeAt < 350) return;
+    duck.userData.lastPokeAt = now;
+    duck.userData.pecking = 0.4;
+
+    if (this.localId) {
+      this.pokeAnimations[this.localId] = 0;
+      this.avatarControllers[this.localId]?.setPoking();
+    }
+    this.sfx?.playPoke();
+    this.sfx?.playQuack();
+
+    duck.getWorldPosition(this._duckWorldPos);
+    this.spawnScorePopup(this._duckWorldPos.x, this._duckWorldPos.z, 'Quack!', {
+      y: this._duckWorldPos.y + 2.4,
+      className: 'duck-quack-popup',
+      life: 1.0,
     });
   }
 
@@ -1820,6 +2074,196 @@ export class Game {
     if (el) el.textContent = text || '';
   }
 
+  isChatFocused() {
+    const input = document.getElementById('chat-input');
+    return !!input && document.activeElement === input;
+  }
+
+  focusChat() {
+    if (this.getPlayMode() !== 'multiplayer') return;
+    const panel = document.getElementById('multiplayer-chat');
+    const input = document.getElementById('chat-input');
+    if (!panel || panel.hidden || !input) return;
+    input.focus();
+  }
+
+  blurChat() {
+    document.getElementById('chat-input')?.blur();
+  }
+
+  syncChatVisibility() {
+    const panel = document.getElementById('multiplayer-chat');
+    if (!panel) return;
+    const hudActive = document.getElementById('hud')?.classList.contains('active');
+    const show = this.getPlayMode() === 'multiplayer' && !!hudActive;
+    panel.hidden = !show;
+    if (!show) this.blurChat();
+  }
+
+  clearChat() {
+    this._chatLines = [];
+    const log = document.getElementById('chat-log');
+    if (log) log.replaceChildren();
+    const input = document.getElementById('chat-input');
+    if (input) input.value = '';
+  }
+
+  appendChatMessage(data) {
+    if (this.getPlayMode() !== 'multiplayer') return;
+    const text = String(data?.text || '').trim();
+    if (!text) return;
+    const name = String(data?.name || 'Sailor').trim() || 'Sailor';
+    const id = data?.id;
+    const line = { id, name, text, at: data?.at || Date.now() };
+    this._chatLines.push(line);
+    if (this._chatLines.length > 40) this._chatLines.shift();
+
+    const log = document.getElementById('chat-log');
+    if (!log) return;
+    const row = document.createElement('div');
+    row.className = 'chat-line' + (id && id === this.localId ? ' is-local' : '');
+    row.innerHTML = `<span class="chat-name">${escapeHtml(name)}</span><span class="chat-text">${escapeHtml(text)}</span>`;
+    log.appendChild(row);
+    while (log.children.length > 40) log.removeChild(log.firstChild);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  sendChatMessage(rawText) {
+    if (this.getPlayMode() !== 'multiplayer' || !this.socket?.connected) return false;
+    const text = String(rawText ?? '').replace(/\s+/g, ' ').trim().slice(0, 100);
+    if (!text) return false;
+    this.socket.emit('chatMessage', { text });
+    return true;
+  }
+
+  bindChatUi() {
+    const form = document.getElementById('chat-form');
+    const input = document.getElementById('chat-input');
+    if (!form || form.dataset.bound === '1') return;
+    form.dataset.bound = '1';
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!input) return;
+      const sent = this.sendChatMessage(input.value);
+      if (sent) input.value = '';
+      // Keep focus for quick follow-ups; Esc blurs
+      input.focus();
+    });
+  }
+
+  showCourseInvitePrompt(visible) {
+    const el = document.getElementById('course-invite-prompt');
+    const text = document.getElementById('course-invite-text');
+    if (!el) return;
+    if (!visible || !this.pendingInvite) {
+      el.hidden = true;
+      return;
+    }
+    if (text) {
+      text.innerHTML = `<strong>${escapeHtml(this.pendingInvite.fromName)}</strong> wants to race <strong>${escapeHtml(this.pendingInvite.courseName)}</strong>`;
+    }
+    el.hidden = false;
+  }
+
+  acceptCourseInvite() {
+    if (!this.pendingInvite || !this.socket) return;
+    const inviteId = this.pendingInvite.inviteId;
+    this.socket.emit('acceptCourseInvite', { inviteId });
+  }
+
+  declineCourseInvite() {
+    if (!this.pendingInvite || !this.socket) return;
+    const inviteId = this.pendingInvite.inviteId;
+    this.socket.emit('declineCourseInvite', { inviteId });
+    this.pendingInvite = null;
+    this.showCourseInvitePrompt(false);
+  }
+
+  formatRaceClock(ms) {
+    const totalSec = Math.max(0, ms / 1000);
+    const m = Math.floor(totalSec / 60);
+    const s = Math.floor(totalSec % 60);
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  formatRaceStatus(row, totalRings) {
+    if (row.finishedAtMs != null) {
+      return `Finished ${this.formatRaceClock(row.finishedAtMs)}`;
+    }
+    const n = Math.min(row.nextIndex ?? 0, totalRings);
+    return `${n}/${totalRings}`;
+  }
+
+  renderRaceHud() {
+    const hud = document.getElementById('race-hud');
+    if (!hud) return;
+    if (!this.activeRace) {
+      hud.hidden = true;
+      return;
+    }
+    hud.hidden = false;
+    const nameEl = document.getElementById('race-hud-name');
+    const progressEl = document.getElementById('race-hud-progress');
+    const timerEl = document.getElementById('race-hud-timer');
+    const listEl = document.getElementById('race-hud-standings');
+    const total = this.activeRace.totalRings || this.activeRace.ringOrder?.length || 0;
+    const localIdx = this.activeRace.localNextIndex ?? 0;
+    if (nameEl) nameEl.textContent = this.activeRace.name || 'Race';
+    if (progressEl) {
+      progressEl.textContent = total
+        ? `Ring ${Math.min(localIdx + 1, total)}/${total}`
+        : 'Race';
+    }
+    if (timerEl) {
+      timerEl.textContent = this.formatRaceClock(performance.now() - this.activeRace.startedAtMs);
+    }
+    if (listEl) {
+      const rows = [...(this.activeRace.standings || [])]
+        .sort((a, b) => (a.place ?? 99) - (b.place ?? 99))
+        .slice(0, 3);
+      listEl.innerHTML = rows.map((row) => {
+        const place = row.place ?? '—';
+        const local = row.id === this.localId ? ' is-local' : '';
+        return `<li class="${local.trim()}"><span class="place">${place}</span><span class="racer-name">${escapeHtml(row.name || 'Sailor')}</span><span class="status">${escapeHtml(this.formatRaceStatus(row, total))}</span></li>`;
+      }).join('');
+    }
+  }
+
+  updateRaceHudTimer() {
+    if (!this.activeRace) return;
+    const timerEl = document.getElementById('race-hud-timer');
+    if (timerEl) {
+      timerEl.textContent = this.formatRaceClock(performance.now() - this.activeRace.startedAtMs);
+    }
+  }
+
+  /** Big centered win fanfare + SFX; race HUD should already be hidden. */
+  showCourseWin(playerName = 'You') {
+    const banner = document.getElementById('course-win-banner');
+    const text = document.getElementById('course-win-text');
+    if (!banner || !text) return;
+    const name = String(playerName || 'You').trim() || 'You';
+    text.textContent = name === 'You' ? 'You won!' : `${name} won!`;
+    banner.hidden = false;
+    banner.removeAttribute('hidden');
+    // Retrigger CSS animation if shown again quickly
+    banner.style.animation = 'none';
+    text.style.animation = 'none';
+    void banner.offsetWidth;
+    banner.style.animation = '';
+    text.style.animation = '';
+    try {
+      this.sfx?.start?.();
+    } catch {
+      /* audio unlock best-effort */
+    }
+    this.sfx?.playCourseWin();
+    clearTimeout(this._courseWinTimer);
+    this._courseWinTimer = setTimeout(() => {
+      banner.hidden = true;
+    }, 2800);
+  }
+
   spawnSplashRipple(x, y, strength = 1) {
     if (!this.scene) return;
     const r = 1.2 + strength * 1.4;
@@ -1837,21 +2281,23 @@ export class Game {
     this._splashRipples.push({ mesh, age: 0, life: 0.7 });
   }
 
-  /** Floating +points above the boat; rises and fades out. */
-  spawnScorePopup(x, z, text) {
+  /** Floating label above a world point; rises and fades out. */
+  spawnScorePopup(x, z, text, opts = {}) {
     if (!this.scene) return;
+    const startY = Number.isFinite(opts.y) ? opts.y : 4.2;
+    const life = Number.isFinite(opts.life) ? opts.life : 1.15;
     const el = document.createElement('div');
-    el.className = 'ring-score-popup';
+    el.className = opts.className || 'ring-score-popup';
     el.textContent = text;
     const label = new CSS2DObject(el);
-    label.position.set(x, 4.2, z);
+    label.position.set(x, startY, z);
     this.scene.add(label);
     this._scorePopups.push({
       label,
       el,
       age: 0,
-      life: 1.15,
-      startY: 4.2,
+      life,
+      startY,
     });
   }
 
@@ -2024,6 +2470,7 @@ export class Game {
     }
     this.updateBuoyBob(time);
     this.updateDuckQuacks();
+    this.updateRaceHudTimer();
     this.updateWindSock();
     // Wind dial tracks rim walk / facing every frame (not only on network wind ticks)
     this.updateWindVaneHUD();

@@ -2,6 +2,12 @@ import * as THREE from 'three';
 import { createWoodBoat } from './BoatModels.js';
 
 const PREVIEW_BG = 0xf3efe6;
+const DEFAULT_COLORS = {
+  hull: '#c4a574',
+  sail: '#f4efe4',
+  flag: '#baffc9',
+  symbol: 'star',
+};
 
 function fitCamera(camera, object, margin = 1.35) {
   const box = new THREE.Box3().setFromObject(object);
@@ -16,6 +22,26 @@ function fitCamera(camera, object, margin = 1.35) {
   camera.far = dist * 20;
   camera.updateProjectionMatrix();
   camera.lookAt(center);
+}
+
+/**
+ * Free preview-only resources. Do NOT dispose GLB geometries/maps — Object3D.clone
+ * shares them with the BoatModels template cache, and disposing those turns hulls black.
+ */
+function disposePreviewBoat(root) {
+  if (!root) return;
+  root.traverse((obj) => {
+    if (!obj.isMesh) return;
+    if (obj.userData?.ownsGeometry && obj.geometry) {
+      obj.geometry.dispose();
+    }
+    const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const m of mats) {
+      if (!m) continue;
+      if (m.userData?.ownsMap && m.map) m.map.dispose();
+      if (m.userData?.ownsMaterial) m.dispose();
+    }
+  });
 }
 
 function makePreviewSlot(el) {
@@ -49,14 +75,32 @@ function makePreviewSlot(el) {
   const pivot = new THREE.Group();
   scene.add(pivot);
 
-  return { el, renderer, scene, camera, pivot, spin: 0.45, disposed: false };
+  return { el, renderer, scene, camera, pivot, spin: 0.45, disposed: false, loadGen: 0 };
 }
 
-async function loadPreviewModel(slot, id) {
-  const object = await createWoodBoat(id, '#c4a574', '#baffc9', 'star');
-  if (!object || slot.disposed) return null;
+async function loadPreviewModel(slot, id, colors) {
+  const gen = ++slot.loadGen;
+  while (slot.pivot.children.length) {
+    const child = slot.pivot.children[0];
+    slot.pivot.remove(child);
+    disposePreviewBoat(child);
+  }
+  slot.object = null;
+
+  const object = await createWoodBoat(
+    id,
+    colors.hull,
+    colors.flag,
+    colors.symbol,
+    colors.sail,
+  );
+  if (!object || slot.disposed || gen !== slot.loadGen) {
+    disposePreviewBoat(object);
+    return null;
+  }
 
   slot.pivot.add(object);
+  slot.object = object;
   fitCamera(slot.camera, slot.pivot, 1.4);
   return object;
 }
@@ -90,6 +134,7 @@ function mountStaticBoatPreviews() {
     pause() {},
     resume() {},
     stop() {},
+    setBoatColors() {},
   };
 }
 
@@ -108,6 +153,8 @@ export function startMenuPreviews({ useStaticBoats = false } = {}) {
   let last = performance.now();
   let stopped = false;
   let paused = false;
+  let colors = { ...DEFAULT_COLORS };
+  let colorTimer = 0;
 
   const cards = document.querySelectorAll('#boat-options .option-card');
 
@@ -120,11 +167,15 @@ export function startMenuPreviews({ useStaticBoats = false } = {}) {
     slot.id = id;
     slots.push(slot);
 
-    loadPreviewModel(slot, id).then((object) => {
-      if (!object || slot.disposed) return;
-      slot.object = object;
-    });
+    loadPreviewModel(slot, id, colors);
   });
+
+  const reloadAll = () => {
+    for (const slot of slots) {
+      if (slot.disposed) continue;
+      loadPreviewModel(slot, slot.id, colors);
+    }
+  };
 
   const tick = (now) => {
     if (stopped) return;
@@ -162,6 +213,7 @@ export function startMenuPreviews({ useStaticBoats = false } = {}) {
       if (stopped) return;
       stopped = true;
       paused = true;
+      clearTimeout(colorTimer);
       cancelAnimationFrame(raf);
       for (const slot of slots) {
         slot.disposed = true;
@@ -175,6 +227,17 @@ export function startMenuPreviews({ useStaticBoats = false } = {}) {
         slot.el.classList.remove('has-model-preview');
       }
       slots.length = 0;
+    },
+    /** Live-update hull / sail / flag colors on menu boat cards (debounced). */
+    setBoatColors(next = {}) {
+      colors = {
+        hull: next.hull ?? colors.hull,
+        sail: next.sail ?? colors.sail,
+        flag: next.flag ?? colors.flag,
+        symbol: next.symbol ?? colors.symbol,
+      };
+      clearTimeout(colorTimer);
+      colorTimer = setTimeout(reloadAll, 120);
     },
   };
 }

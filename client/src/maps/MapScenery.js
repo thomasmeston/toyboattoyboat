@@ -221,8 +221,56 @@ function createDuckFamily() {
   return family;
 }
 
+/** Island / fountain solids ducks must swim around ({ x, z, radius } in world XZ). */
+export function buildDuckAvoids(map, obstacles = []) {
+  const avoids = [];
+  const cr = map?.centerHazardRadius || 0;
+  if (cr > 0) avoids.push({ x: 0, z: 0, radius: cr });
+  for (const s of map?.scenerySolids || []) {
+    avoids.push({ x: s.x, z: s.y, radius: s.radius });
+  }
+  for (const obs of obstacles) {
+    if (!obs) continue;
+    // Land-like solids only — leave rings / pads / leaves for ducks to pass
+    if (
+      obs.type !== 'island'
+      && obs.type !== 'lighthouse'
+      && obs.type !== 'boathouse'
+      && obs.type !== 'rock'
+    ) {
+      continue;
+    }
+    // scenerySolids are already listed above (and arrive as type island + noMesh)
+    if (obs.noMesh) continue;
+    avoids.push({ x: obs.x, z: obs.y, radius: obs.radius });
+  }
+  return avoids;
+}
+
+function duckClearRadius(obj) {
+  return obj.userData?.kind === 'duckFamily' ? 4.2 : 1.35;
+}
+
+function placeDuckOnWater(waterRx, waterRz, avoids, bodyR, tMin, tMax) {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const angle = Math.random() * Math.PI * 2;
+    const t = tMin + Math.random() * Math.max(0, tMax - tMin);
+    const x = Math.cos(angle) * waterRx * t;
+    const z = Math.sin(angle) * waterRz * t;
+    let clear = true;
+    for (const a of avoids) {
+      if (Math.hypot(x - a.x, z - a.z) < a.radius + bodyR + 2) {
+        clear = false;
+        break;
+      }
+    }
+    if (clear) return { x, z };
+  }
+  return { x: waterRx * 0.55, z: 0 };
+}
+
 /** Solo ducks + occasional mommy-and-babies procession for a map basin. */
-function createLakeDucks(waterRx, waterRz = waterRx) {
+function createLakeDucks(waterRx, waterRz = waterRx, avoids = []) {
   const root = new THREE.Group();
   root.name = 'LakeDucks';
   let duckSeq = 0;
@@ -234,9 +282,8 @@ function createLakeDucks(waterRx, waterRz = waterRx) {
   for (let i = 0; i < soloCount; i++) {
     const duck = createDuck({ hen: Math.random() < 0.45 });
     tagDuck(duck);
-    const angle = Math.random() * Math.PI * 2;
-    const t = 0.25 + Math.random() * 0.5;
-    duck.position.set(Math.cos(angle) * waterRx * t, duck.userData.waterY, Math.sin(angle) * waterRz * t);
+    const pos = placeDuckOnWater(waterRx, waterRz, avoids, 1.35, 0.25, 0.75);
+    duck.position.set(pos.x, duck.userData.waterY, pos.z);
     duck.userData.boundsRx = waterRx * 0.82;
     duck.userData.boundsRz = waterRz * 0.82;
     duck.rotation.y = duck.userData.heading;
@@ -248,13 +295,8 @@ function createLakeDucks(waterRx, waterRz = waterRx) {
     const family = createDuckFamily();
     tagDuck(family.userData.mom);
     for (const baby of family.userData.babies || []) tagDuck(baby);
-    const angle = Math.random() * Math.PI * 2;
-    const t = 0.3 + Math.random() * 0.4;
-    family.position.set(
-      Math.cos(angle) * waterRx * t,
-      family.userData.waterY,
-      Math.sin(angle) * waterRz * t,
-    );
+    const pos = placeDuckOnWater(waterRx, waterRz, avoids, 4.2, 0.3, 0.7);
+    family.position.set(pos.x, family.userData.waterY, pos.z);
     family.userData.boundsRx = waterRx * 0.8;
     family.userData.boundsRz = waterRz * 0.8;
     root.add(family);
@@ -294,9 +336,65 @@ function animateDuckHead(duck, time, dt) {
   }
 }
 
+/** Shortest signed delta from a → b in (−π, π]. */
+function angleDelta(a, b) {
+  let d = b - a;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+/**
+ * Steer / push ducks around island solids so they swim past instead of clipping.
+ * @param {{ x: number, z: number, radius: number }[]} avoids
+ */
+function applyDuckIslandAvoid(obj, heading, speed, dt, avoids) {
+  if (!avoids?.length) return heading;
+  const bodyR = duckClearRadius(obj);
+  let h = heading;
+  const look = 3.8 + speed * 0.9;
+
+  for (const a of avoids) {
+    const clearR = a.radius + bodyR + 1.1;
+    const dx = obj.position.x - a.x;
+    const dz = obj.position.z - a.z;
+    const dist = Math.hypot(dx, dz) || 1e-4;
+    const nx = dx / dist;
+    const nz = dz / dist;
+
+    // Inside / overlapping — pop out and head along the nearer tangent
+    if (dist < clearR) {
+      obj.position.x = a.x + nx * clearR;
+      obj.position.z = a.z + nz * clearR;
+      const tangent = Math.atan2(nz, nx) + Math.PI / 2;
+      const alt = tangent + Math.PI;
+      h = Math.abs(angleDelta(h, tangent)) <= Math.abs(angleDelta(h, alt)) ? tangent : alt;
+      obj.userData.turnTimer = 0.7 + Math.random() * 1.1;
+      continue;
+    }
+
+    // Ahead on current heading — curve around the obstacle
+    if (dist < clearR + look) {
+      const fx = Math.cos(h);
+      const fz = Math.sin(h);
+      const toward = -(nx * fx + nz * fz); // >0 when swimming into the island
+      if (toward > 0.08) {
+        const cross = fx * (-nz) - fz * (-nx); // left/right of approach
+        const side = cross >= 0 ? 1 : -1;
+        const desired = Math.atan2(nz, nx) + side * (Math.PI / 2);
+        const urgency = toward * (1.1 + (clearR + look - dist) / look);
+        h += angleDelta(h, desired) * Math.min(1, dt * (2.4 + urgency * 2.5));
+        obj.userData.turnTimer = Math.max(obj.userData.turnTimer ?? 0, 0.55);
+      }
+    }
+  }
+  return h;
+}
+
 function stepDuckWander(obj, time, dt, {
   defaultSpeed = 1.2,
   turnScale = 1.6,
+  avoids = [],
 } = {}) {
   obj.userData.turnTimer = (obj.userData.turnTimer ?? 2) - dt;
   if (obj.userData.turnTimer <= 0) {
@@ -315,10 +413,14 @@ function stepDuckWander(obj, time, dt, {
     obj.userData.turnTimer = 1.2 + Math.random() * 2;
   }
 
-  const heading = obj.userData.heading || 0;
   const spd = obj.userData.speed || defaultSpeed;
+  let heading = applyDuckIslandAvoid(obj, obj.userData.heading || 0, spd, dt, avoids);
   obj.position.x += Math.cos(heading) * spd * dt;
   obj.position.z += Math.sin(heading) * spd * dt;
+  // Resolve again after the step in case we crossed a thin edge
+  heading = applyDuckIslandAvoid(obj, heading, spd, dt, avoids);
+  obj.userData.heading = heading;
+
   const waterY = obj.userData.waterY ?? 0.12;
   const phase = obj.userData.phase || 0;
   obj.position.y = waterY + Math.sin(time * 2.4 + phase) * 0.05;
@@ -643,8 +745,9 @@ export function createConservatoryScenery(map) {
   const pathRz = map.path.rz;
   const rzScale = rz / rx;
 
+  // Raised curb spans water edge (≈rx-2.2) to path — same band as ShoreRim
   const curb = new THREE.Mesh(
-    new THREE.TorusGeometry(rx + 1.6, 1.4, 4, 64),
+    new THREE.TorusGeometry(rx + 0.55, 2.75, 4, 64),
     createPaperMaterial(PALETTE.graniteRim),
   );
   curb.rotation.x = Math.PI / 2;
@@ -1322,8 +1425,9 @@ export function createEchoParkScenery(map) {
   const pathRz = map.path.rz;
   const rzScale = rz / rx;
 
+  // Raised curb spans water edge (≈rx-2.2) to path — same band as ShoreRim
   const curb = new THREE.Mesh(
-    new THREE.TorusGeometry(rx + 1.4, 1.2, 4, 64),
+    new THREE.TorusGeometry(rx + 0.45, 2.65, 4, 64),
     createPaperMaterial(0xb8c4a8),
   );
   curb.rotation.x = Math.PI / 2;
@@ -1438,6 +1542,21 @@ export function buildMapWorld(map) {
   basin.name = 'Basin';
   root.add(basin);
 
+  // Shore ledge: water disk is inset (rx-2.2) while the raised curb sits near rx+…,
+  // so the cream fog/background was showing through as a white ring. Fill with
+  // the same barrier material as each map's curb.
+  const rimColor =
+    palette === 'la' ? 0xb8c4a8 : palette === 'nyc' ? PALETTE.graniteRim : PALETTE.fountainRim;
+  const shore = createEllipseRingMesh(
+    rx - 2.5,
+    rx + 3.8,
+    rz / rx,
+    createPaperMaterial(rimColor),
+    0.04,
+  );
+  shore.name = 'ShoreRim';
+  root.add(shore);
+
   let centerFountain = null;
   let scenery;
   if (map.sceneryKey === 'conservatory') {
@@ -1453,7 +1572,10 @@ export function buildMapWorld(map) {
   }
   root.add(scenery);
   root.add(createFishSchools(rx, rz));
-  root.add(createLakeDucks(rx, rz));
+  // Landmark solids first; Game refreshes with random islands after initGame
+  const duckAvoids = buildDuckAvoids(map, []);
+  root.userData.duckAvoids = duckAvoids;
+  root.add(createLakeDucks(rx, rz, duckAvoids));
 
   return { root, waterMat, centerFountain, scenery };
 }
@@ -1467,6 +1589,7 @@ export function updateMapAmbience(root, time, ambient = null) {
   const ambientById = ambient
     ? Object.fromEntries(ambient.map((a) => [a.id, a]))
     : null;
+  const duckAvoids = root.userData?.duckAvoids || [];
   root.traverse((obj) => {
     const kind = obj.userData?.kind;
     if (!kind) return;
@@ -1492,13 +1615,13 @@ export function updateMapAmbience(root, time, ambient = null) {
       const prev = obj.userData.lastTime;
       const dt = prev == null ? 0.016 : Math.min(0.05, Math.max(0, time - prev));
       obj.userData.lastTime = time;
-      stepDuckWander(obj, time, dt, { defaultSpeed: 1.2, turnScale: 1.8 });
+      stepDuckWander(obj, time, dt, { defaultSpeed: 1.2, turnScale: 1.8, avoids: duckAvoids });
       animateDuckHead(obj, time, dt);
     } else if (kind === 'duckFamily') {
       const prev = obj.userData.lastTime;
       const dt = prev == null ? 0.016 : Math.min(0.05, Math.max(0, time - prev));
       obj.userData.lastTime = time;
-      stepDuckWander(obj, time, dt, { defaultSpeed: 1.5, turnScale: 1.2 });
+      stepDuckWander(obj, time, dt, { defaultSpeed: 1.5, turnScale: 1.2, avoids: duckAvoids });
       const mom = obj.userData.mom;
       if (mom) animateDuckHead(mom, time, dt);
       const babies = obj.userData.babies || [];

@@ -110,6 +110,57 @@ toyboattoyboat/
 - **Multiplayer:** run the server where others can reach it (or via a Cloudflare Tunnel), then paste that Socket.IO URL in Multiplayer setup (or `?server=`).
 - GitHub Pages hosts the client only; multiplayer still needs a reachable Socket.IO host.
 
+### Host the server for friends (someone else’s machine)
+
+The client (Vite / GitHub Pages) does **not** need to run on the host. Only the Socket.IO server does. The host needs **`server/`** and **`shared/`** (the server imports `../shared/fountainSim.js`).
+
+**Requirements**
+
+- Node.js 18+ (20+ recommended)
+- A public TCP port players can reach (default **3005**, or set `PORT`)
+
+**Install & run (from repo root)**
+
+```bash
+git clone https://github.com/thomasmeston/toyboattoyboat.git
+cd toyboattoyboat
+npm install
+npm run start --workspace=server
+```
+
+Health check: `GET /health` → `{ "status": "ok" }`.
+
+**Host checklist**
+
+- Open the firewall for that port
+- Prefer HTTPS + WSS (nginx or Caddy reverse proxy) for friends on the public internet
+- Keep the process up after logout (`systemd`, PM2, Docker, etc.)
+- CORS is already `origin: '*'`, so Pages and local clients can connect
+
+**What the host sends back**
+
+A public server URL, for example:
+
+- `https://games.example.com`
+- `http://203.0.113.10:3005` (LAN / less ideal on the open internet)
+
+**What players do**
+
+1. Open the game client (GitHub Pages or local Vite).
+2. Choose **Multiplayer**.
+3. Paste the host’s server URL (or use `?server=https://…`).
+4. Customize → **Set Sail**. Everyone using the same server URL shares one lake.
+
+### Temporary host on your own PC (Cloudflare Tunnel)
+
+1. `npm run dev` (server on `:3005`).
+2. Tunnel the **server**, not the Vite port:
+   ```bash
+   cloudflared tunnel --url http://localhost:3005
+   ```
+3. Paste the printed `https://….trycloudflare.com` URL into Multiplayer (or `?server=`).
+4. Friends use the same URL. Quick tunnels stop when `cloudflared` or your PC sleeps.
+
 ## License
 
 Private project — all rights reserved unless otherwise noted.

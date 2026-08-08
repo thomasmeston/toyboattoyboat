@@ -274,7 +274,15 @@ export class Sfx {
     this._playFromPool(pool, 0.75, 0.97 + Math.random() * 0.06);
   }
 
-  /** Soft short quack when a boat brushes a duck. */
+  /** Louder fanfare when the local player wins a course / race. */
+  playCourseWin() {
+    if (!this._started || this._suspended || this._volume <= 0.001) return;
+    const pool = this._ringPools.bonus || this._ringPools.coin
+      || this._ringPools[this._ringId] || this._ringPools[DEFAULT_RING];
+    this._playFromPool(pool, 1.15, 0.98 + Math.random() * 0.04);
+  }
+
+  /** Soft short quack when a boat brushes a duck or the stick pokes one. */
   playQuack() {
     if (!this._started || this._suspended || this._volume <= 0.001) return;
     this._playFromPool(this._quackPool, 0.95, 0.92 + Math.random() * 0.16);

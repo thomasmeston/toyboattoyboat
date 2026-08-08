@@ -128,13 +128,19 @@
                             <div class="picker-grid">
                                 <label class="picker-card" for="boat-color">
                                     <span class="picker-swatch">
-                                        <input type="color" id="boat-color" value="#c4a574">
+                                        <input type="color" id="boat-color" value="#c4a574" title="Hull color">
                                     </span>
                                     <span>Hull</span>
                                 </label>
+                                <label class="picker-card" for="sail-color">
+                                    <span class="picker-swatch">
+                                        <input type="color" id="sail-color" value="#f4efe4" title="Sail color">
+                                    </span>
+                                    <span>Sail</span>
+                                </label>
                                 <label class="picker-card" for="flag-color">
                                     <span class="picker-swatch">
-                                        <input type="color" id="flag-color" value="#baffc9">
+                                        <input type="color" id="flag-color" value="#baffc9" title="Flag color">
                                     </span>
                                     <span>Flag</span>
                                 </label>
@@ -215,7 +221,7 @@
 
         <!-- HUD (Heads Up Display) -->
         <div id="hud" class="hud-container">
-            <!-- Top bar: condition+score left, wind right -->
+            <!-- Top bar: condition+score left, race center, wind right -->
             <div class="hud-row hud-top">
                 <div class="hud-top-left">
                     <div class="glass-bar-container">
@@ -233,6 +239,25 @@
                     </div>
                 </div>
 
+                <div class="hud-top-center">
+                    <div id="race-hud" class="race-hud glass-card-mini" hidden>
+                        <div class="race-hud-header">
+                            <span id="race-hud-name" class="race-hud-name">Race</span>
+                            <span id="race-hud-progress" class="race-hud-progress">Ring 1/3</span>
+                            <span id="race-hud-timer" class="race-hud-timer">0:00</span>
+                        </div>
+                        <ol id="race-hud-standings" class="race-hud-standings"></ol>
+                    </div>
+
+                    <div id="course-invite-prompt" class="course-invite-prompt glass-card-mini" hidden>
+                        <p id="course-invite-text" class="course-invite-text"></p>
+                        <div class="course-invite-actions">
+                            <button type="button" id="btn-invite-accept" class="btn-primary course-invite-btn">Accept <span class="desktop-only">Y</span></button>
+                            <button type="button" id="btn-invite-decline" class="btn-secondary course-invite-btn">Decline <span class="desktop-only">N</span></button>
+                        </div>
+                    </div>
+                </div>
+
                 <div class="hud-top-right">
                     <div class="wind-vane-container glass-card-mini">
                         <div class="wind-vane-arrow-wrapper">
@@ -246,6 +271,21 @@
                 </div>
             </div>
 
+            <div id="multiplayer-chat" class="multiplayer-chat glass-card-mini" hidden>
+                <div id="chat-log" class="chat-log" aria-live="polite"></div>
+                <form id="chat-form" class="chat-form" autocomplete="off">
+                    <input
+                        id="chat-input"
+                        class="chat-input"
+                        type="text"
+                        maxlength="100"
+                        placeholder="Chat… (Enter)"
+                        aria-label="Multiplayer chat"
+                    >
+                    <button type="submit" id="chat-send" class="btn-secondary chat-send">Send</button>
+                </form>
+            </div>
+
             <!-- Bottom bar controls -->
             <div class="hud-row hud-bottom">
                 <div class="controls-hint glass-card-mini desktop-only">
@@ -254,6 +294,8 @@
                     <span>Push <strong>Click</strong></span>
                     <span class="divider">·</span>
                     <span>Menu <strong>Esc</strong></span>
+                    <span class="divider chat-hint-divider">·</span>
+                    <span class="chat-hint">Chat <strong>Enter</strong></span>
                 </div>
                 <div class="controls-hint glass-card-mini touch-only">
                     <span>Hold <strong>←</strong><strong>→</strong></span>
@@ -288,6 +330,11 @@
                     <button type="button" id="btn-mobile-pause" class="mobile-btn mobile-btn-action" aria-label="Pause">Pause</button>
                 </div>
             </div>
+        </div>
+
+        <!-- Course / race win fanfare (outside #hud so flex/padding can't clip it) -->
+        <div id="course-win-banner" class="course-win-banner" hidden aria-live="polite">
+            <p id="course-win-text" class="course-win-text">You won!</p>
         </div>
 
         <!-- Game Over / Respawn Screen -->

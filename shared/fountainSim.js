@@ -117,6 +117,20 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
   let lastRingClear = { at: -999, by: null };
   let splashEmitCooldown = 0;
 
+  /** Shared bot-vs-human ring race (null when idle). */
+  let race = null;
+  /** Pending rim invite from a bot to a human. */
+  let pendingInvite = null;
+  let inviteCooldown = 10 + Math.random() * 8;
+  let raceSerial = 0;
+  let inviteSerial = 0;
+
+  const RING_RACE_COURSE_IDS = ['figure_eight', 'island_hop', 'rim_run'];
+  const INVITE_APPROACH_RAD = 0.12;
+  const INVITE_EXPIRE_SEC = 12;
+  const INVITE_COOLDOWN_MIN = 25;
+  const INVITE_COOLDOWN_MAX = 45;
+
   function structuredCloneSafe(value) {
     return JSON.parse(JSON.stringify(value));
   }
@@ -356,6 +370,17 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
     return cleaned || 'Sailor';
   }
 
+  const CHAT_MAX_LEN = 100;
+  const CHAT_COOLDOWN = 0.85; // seconds between messages per player
+
+  function sanitizeChatText(text) {
+    return String(text ?? '')
+      .replace(/[\u0000-\u001F\u007F]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, CHAT_MAX_LEN);
+  }
+
   function randomBotName(used = new Set()) {
     for (let attempt = 0; attempt < 24; attempt++) {
       const first = BOT_FIRST[Math.floor(Math.random() * BOT_FIRST.length)];
@@ -376,6 +401,7 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
       characterType: BOT_CHARS[Math.floor(Math.random() * BOT_CHARS.length)],
       boatType: BOT_TYPES[Math.floor(Math.random() * BOT_TYPES.length)],
       boatColor: randomHexColor(),
+      sailColor: randomHexColor(),
       flagColor: randomHexColor(),
       flagSymbol: BOT_SYMBOLS[Math.floor(Math.random() * BOT_SYMBOLS.length)],
       stickColor: randomHexColor(),
@@ -438,6 +464,8 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
       id: null,
       status: 'idle',
       kind: 'rings',
+      mode: null,
+      raceId: null,
       ringOrder: [],
       collected: null,
       nextIndex: 0,
@@ -446,10 +474,233 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
     };
   }
 
+  function playerDisplayName(p) {
+    return p?.boat?.customization?.playerName || p?.playerName || 'Sailor';
+  }
+
+  function angleDiffShort(from, to) {
+    let d = to - from;
+    while (d > Math.PI) d -= Math.PI * 2;
+    while (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  }
+
+  function normalizeAngle(a) {
+    let x = a;
+    while (x < 0) x += Math.PI * 2;
+    while (x >= Math.PI * 2) x -= Math.PI * 2;
+    return x;
+  }
+
+  function scheduleNextInvite() {
+    inviteCooldown = INVITE_COOLDOWN_MIN + Math.random() * (INVITE_COOLDOWN_MAX - INVITE_COOLDOWN_MIN);
+  }
+
+  function clearPendingInvite(reason) {
+    if (!pendingInvite) return;
+    const { inviteId, fromId, toId } = pendingInvite;
+    if (reason === 'expired') {
+      emit('courseInviteExpired', { inviteId }, toId);
+    }
+    const from = players[fromId];
+    if (from?.bot) {
+      from.bot.mode = 'idle';
+      from.bot.inviteTargetId = null;
+    }
+    pendingInvite = null;
+    scheduleNextInvite();
+  }
+
+  function buildRaceStandings() {
+    if (!race) return [];
+    const total = race.ringOrder.length;
+    const rows = [];
+    for (const id of Object.keys(race.entrants)) {
+      const e = race.entrants[id];
+      const p = players[id];
+      let distNext = 9999;
+      if (e.finishedAt == null && e.nextIndex < total) {
+        const ringId = race.ringOrder[e.nextIndex];
+        const obs = obstacles.find((o) => o.id === ringId);
+        const boat = p?.boat;
+        if (obs && boat) distNext = Math.hypot(boat.x - obs.x, boat.y - obs.y);
+      }
+      rows.push({
+        id,
+        name: playerDisplayName(p),
+        isBot: !!p?.isBot,
+        nextIndex: e.nextIndex,
+        finishedAtMs: e.finishedAt != null
+          ? Math.round((e.finishedAt - race.startedAt) * 1000)
+          : null,
+        distNext,
+      });
+    }
+    rows.sort((a, b) => {
+      const aFin = a.finishedAtMs != null;
+      const bFin = b.finishedAtMs != null;
+      if (aFin && bFin) return a.finishedAtMs - b.finishedAtMs;
+      if (aFin) return -1;
+      if (bFin) return 1;
+      if (b.nextIndex !== a.nextIndex) return b.nextIndex - a.nextIndex;
+      return a.distNext - b.distNext;
+    });
+    return rows.map(({ distNext: _d, ...r }, i) => ({ ...r, place: i + 1 }));
+  }
+
+  function emitRaceProgress() {
+    if (!race) return;
+    const local = race.entrants[race.humanId];
+    const nextIndex = local?.nextIndex ?? 0;
+    emit('raceProgress', {
+      raceId: race.raceId,
+      courseId: race.courseId,
+      standings: buildRaceStandings(),
+      totalRings: race.ringOrder.length,
+      localNextIndex: nextIndex,
+      nextRingId: race.ringOrder[nextIndex] || null,
+    }, race.humanId);
+  }
+
+  function endRace(reason) {
+    if (!race) return;
+    const payload = {
+      raceId: race.raceId,
+      courseId: race.courseId,
+      name: race.name,
+      reason,
+      standings: buildRaceStandings(),
+    };
+    const humanId = race.humanId;
+    for (const id of Object.keys(race.entrants)) {
+      const p = players[id];
+      if (!p) continue;
+      p.course = idleCourse();
+      if (p.bot) {
+        p.bot.mode = 'idle';
+        p.bot.inviteTargetId = null;
+      }
+    }
+    race = null;
+    emit('raceFinished', payload, humanId);
+    scheduleNextInvite();
+  }
+
+  function startRaceFromInvite(humanId) {
+    if (!pendingInvite || pendingInvite.toId !== humanId) return false;
+    const inv = pendingInvite;
+    const def = COURSE_DEFS[inv.courseId];
+    const ringOrder = buildCourseOrder(obstacles, inv.courseId);
+    if (!def || !ringOrder) {
+      emit('courseError', { message: 'Not enough rings for this course.' }, humanId);
+      clearPendingInvite('cancel');
+      return false;
+    }
+
+    const human = players[humanId];
+    const inviter = players[inv.fromId];
+    if (!human?.isPlaying || !inviter?.isPlaying) {
+      clearPendingInvite('cancel');
+      return false;
+    }
+
+    let second = null;
+    let bestDist = Infinity;
+    for (const p of Object.values(players)) {
+      if (!p.isBot || !p.isPlaying || p.id === inv.fromId) continue;
+      if (p.bot?.mode === 'race') continue;
+      const d = Math.abs(angleDiffShort(p.playerAngle, human.playerAngle));
+      if (d < bestDist) {
+        bestDist = d;
+        second = p;
+      }
+    }
+
+    const entrantIds = [humanId, inv.fromId];
+    if (second) entrantIds.push(second.id);
+
+    const fromBot = inviter.bot;
+    pendingInvite = null;
+    if (fromBot) {
+      fromBot.mode = 'idle';
+      fromBot.inviteTargetId = null;
+    }
+
+    const raceId = `race_${++raceSerial}`;
+    const entrants = {};
+    for (const id of entrantIds) {
+      entrants[id] = { nextIndex: 0, finishedAt: null };
+      const p = players[id];
+      p.course = {
+        id: inv.courseId,
+        status: 'active',
+        kind: 'rings',
+        mode: 'race',
+        raceId,
+        ringOrder: [...ringOrder],
+        collected: null,
+        nextIndex: 0,
+        startedAt: simTime,
+        finishedAt: 0,
+      };
+      if (p.isBot && p.bot) {
+        p.bot.mode = 'race';
+        p.bot.pokeTimer = 0.35 + Math.random() * 0.5;
+        p.bot.dir = 0;
+        p.bot.dirTimer = 99;
+      }
+    }
+
+    race = {
+      raceId,
+      courseId: inv.courseId,
+      name: def.name,
+      ringOrder: [...ringOrder],
+      startedAt: simTime,
+      humanId,
+      entrants,
+    };
+
+    emit('raceStarted', {
+      raceId,
+      courseId: inv.courseId,
+      name: def.name,
+      ringOrder,
+      nextRingId: ringOrder[0],
+      medalTimes: def.medalTimes,
+      entrants: entrantIds.map((id) => ({
+        id,
+        name: playerDisplayName(players[id]),
+        isBot: !!players[id]?.isBot,
+      })),
+    }, humanId);
+    emitRaceProgress();
+    return true;
+  }
+
   function finishCourse(playerId) {
     const player = players[playerId];
     const course = player?.course;
     if (!course || course.status !== 'active') return;
+
+    if (course.mode === 'race' && race?.entrants[playerId]) {
+      const e = race.entrants[playerId];
+      if (e.finishedAt == null) e.finishedAt = simTime;
+      course.status = 'complete';
+      course.finishedAt = simTime;
+      if (player.bot) {
+        player.bot.mode = 'idle';
+        player.bot.dirTimer = 1 + Math.random() * 2;
+      }
+      emitRaceProgress();
+      const allDone = Object.values(race.entrants).every((en) => en.finishedAt != null);
+      // Don't wait for trailing bots — human 1st place should end (and celebrate) immediately.
+      const humanPlace = buildRaceStandings().find((s) => s.id === race.humanId)?.place;
+      const humanFinished = race.entrants[race.humanId]?.finishedAt != null;
+      if (allDone || (humanFinished && humanPlace === 1)) endRace('complete');
+      return;
+    }
+
     const timeMs = Math.round((simTime - course.startedAt) * 1000);
     const medal = medalForTime(course.id, timeMs);
     course.status = 'complete';
@@ -470,6 +721,16 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
     const expect = course.ringOrder[course.nextIndex];
     if (obstacleId !== expect) return;
     course.nextIndex += 1;
+
+    if (course.mode === 'race' && race?.entrants[playerId]) {
+      race.entrants[playerId].nextIndex = course.nextIndex;
+      emitRaceProgress();
+      if (course.nextIndex >= course.ringOrder.length) {
+        finishCourse(playerId);
+      }
+      return;
+    }
+
     emit('courseProgress', {
       courseId: course.id,
       nextIndex: course.nextIndex,
@@ -593,8 +854,11 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
         isBot: true,
         isPlaying: true,
         playerAngle,
+        course: idleCourse(),
         boat: createBoatAtAngle(playerAngle, customization),
         bot: {
+          mode: 'idle',
+          inviteTargetId: null,
           dir: Math.random() < 0.5 ? -1 : 1,
           dirTimer: 1 + Math.random() * 3,
           pokeTimer: 2 + Math.random() * 4,
@@ -605,6 +869,25 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
   }
 
   function clearComputerPlayers() {
+    if (pendingInvite) {
+      const toId = pendingInvite.toId;
+      pendingInvite = null;
+      emit('courseInviteExpired', { inviteId: null }, toId);
+    }
+    if (race) {
+      const humanId = race.humanId;
+      race = null;
+      if (players[humanId]) {
+        players[humanId].course = idleCourse();
+        emit('raceFinished', {
+          raceId: null,
+          courseId: null,
+          name: '',
+          reason: 'bots_cleared',
+          standings: [],
+        }, humanId);
+      }
+    }
     const botIds = Object.keys(players).filter((id) => players[id]?.isBot);
     for (const id of botIds) {
       delete players[id];
@@ -715,12 +998,115 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
     }
   }
 
+  function updateInviteSystem(dt) {
+    if (pendingInvite) {
+      if (simTime >= pendingInvite.expiresAt) {
+        clearPendingInvite('expired');
+      }
+      return;
+    }
+    if (race) return;
+    inviteCooldown -= dt;
+    if (inviteCooldown > 0) return;
+
+    const humans = Object.values(players).filter(
+      (p) => p.isPlaying && !p.isBot && p.boat && !p.boat.isSunk,
+    );
+    const human = humans.find((h) => !h.course || h.course.status !== 'active');
+    if (!human) {
+      inviteCooldown = 6;
+      return;
+    }
+
+    const freeBots = Object.values(players).filter(
+      (p) => p.isPlaying
+        && p.isBot
+        && p.bot
+        && p.bot.mode === 'idle'
+        && p.boat
+        && !p.boat.isSunk,
+    );
+    if (!freeBots.length) {
+      inviteCooldown = 6;
+      return;
+    }
+
+    const courseId = RING_RACE_COURSE_IDS[Math.floor(Math.random() * RING_RACE_COURSE_IDS.length)];
+    if (!buildCourseOrder(obstacles, courseId)) {
+      inviteCooldown = 10;
+      return;
+    }
+
+    let bot = freeBots[0];
+    let best = Infinity;
+    for (const b of freeBots) {
+      const d = Math.abs(angleDiffShort(b.playerAngle, human.playerAngle));
+      if (d < best) {
+        best = d;
+        bot = b;
+      }
+    }
+
+    pendingInvite = {
+      inviteId: `inv_${++inviteSerial}`,
+      fromId: bot.id,
+      toId: human.id,
+      courseId,
+      expiresAt: simTime + INVITE_EXPIRE_SEC,
+      offered: false,
+    };
+    bot.bot.mode = 'invite';
+    bot.bot.inviteTargetId = human.id;
+    bot.bot.dir = 0;
+    bot.bot.dirTimer = 99;
+  }
+
+  function updateBotRaceAI(player, dt) {
+    const ai = player.bot;
+    const id = player.id;
+    const entrant = race?.entrants[id];
+    if (!race || !entrant || entrant.finishedAt != null) {
+      ai.mode = 'idle';
+      ai.dirTimer = 1 + Math.random() * 2;
+      return;
+    }
+    const boat = player.boat;
+    const ringId = race.ringOrder[entrant.nextIndex];
+    const obs = obstacles.find((o) => o.id === ringId);
+    if (!boat || !obs) return;
+
+    const targetAngle = Math.atan2(obs.y, obs.x);
+    const diff = angleDiffShort(player.playerAngle, targetAngle);
+    if (Math.abs(diff) > 0.08) {
+      player.playerAngle = normalizeAngle(
+        player.playerAngle + Math.sign(diff) * BOT_WALK_SPEED * 1.35 * dt,
+      );
+    }
+
+    ai.pokeTimer -= dt;
+    if (ai.pokeTimer <= 0) {
+      ai.pokeTimer = 0.85 + Math.random() * 0.9;
+      const dx = obs.x - boat.x;
+      const dy = obs.y - boat.y;
+      const len = Math.hypot(dx, dy) || 1;
+      const pull = Math.min(BOAT_HIT_RADIUS * 0.55, 2.2);
+      applyBoatPoke(id, boat.x + (dx / len) * pull, boat.y + (dy / len) * pull);
+    }
+  }
+
   function updateComputerPlayers(dt) {
+    updateInviteSystem(dt);
+
     for (const id in players) {
       const player = players[id];
       if (!player?.isBot || !player.isPlaying || !player.bot) continue;
       const ai = player.bot;
+      if (!ai.mode) ai.mode = 'idle';
+
       if (player.boat?.isSunk) {
+        if (ai.mode === 'invite' && pendingInvite?.fromId === id) {
+          clearPendingInvite('cancel');
+        }
         if (ai.respawnTimer <= 0) ai.respawnTimer = 4 + Math.random() * 4;
         ai.respawnTimer -= dt;
         if (ai.respawnTimer <= 0) {
@@ -732,6 +1118,37 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
         }
         continue;
       }
+
+      if (ai.mode === 'race') {
+        updateBotRaceAI(player, dt);
+        continue;
+      }
+
+      if (ai.mode === 'invite' && pendingInvite?.fromId === id) {
+        const target = players[pendingInvite.toId];
+        if (!target?.isPlaying || !target.boat || target.boat.isSunk) {
+          clearPendingInvite('cancel');
+          continue;
+        }
+        const diff = angleDiffShort(player.playerAngle, target.playerAngle);
+        if (Math.abs(diff) > INVITE_APPROACH_RAD) {
+          player.playerAngle = normalizeAngle(
+            player.playerAngle + Math.sign(diff) * BOT_WALK_SPEED * 1.2 * dt,
+          );
+        } else if (!pendingInvite.offered) {
+          pendingInvite.offered = true;
+          const def = COURSE_DEFS[pendingInvite.courseId];
+          emit('courseInviteOffer', {
+            inviteId: pendingInvite.inviteId,
+            fromId: pendingInvite.fromId,
+            fromName: playerDisplayName(player),
+            courseId: pendingInvite.courseId,
+            courseName: def?.name || pendingInvite.courseId,
+          }, pendingInvite.toId);
+        }
+        continue;
+      }
+
       ai.dirTimer -= dt;
       if (ai.dirTimer <= 0) {
         const roll = Math.random();
@@ -740,9 +1157,7 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
         ai.dirTimer = 1.5 + Math.random() * 4;
       }
       if (ai.dir !== 0) {
-        player.playerAngle += ai.dir * BOT_WALK_SPEED * dt;
-        while (player.playerAngle < 0) player.playerAngle += Math.PI * 2;
-        while (player.playerAngle >= Math.PI * 2) player.playerAngle -= Math.PI * 2;
+        player.playerAngle = normalizeAngle(player.playerAngle + ai.dir * BOT_WALK_SPEED * dt);
       }
       ai.pokeTimer -= dt;
       if (ai.pokeTimer <= 0 && player.boat) {
@@ -1208,6 +1623,16 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
     connectedIds.delete(playerId);
     const leaving = players[playerId];
     const wasHuman = leaving && !leaving.isBot;
+    if (pendingInvite && (pendingInvite.toId === playerId || pendingInvite.fromId === playerId)) {
+      clearPendingInvite('cancel');
+    }
+    if (race && race.humanId === playerId) {
+      endRace('left');
+    } else if (race?.entrants[playerId]) {
+      delete race.entrants[playerId];
+      if (Object.keys(race.entrants).length <= 1) endRace('left');
+      else emitRaceProgress();
+    }
     delete players[playerId];
     emit('playerLeft', { id: playerId });
     if (wasHuman && !hasHumanPlayers()) clearComputerPlayers();
@@ -1236,6 +1661,7 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
         characterType: data.characterType || 'boy',
         boatType: data.boatType || 'standard',
         boatColor: data.boatColor || '#ff9999',
+        sailColor: data.sailColor || '#f4efe4',
         flagColor: data.flagColor || '#9999ff',
         flagSymbol: data.flagSymbol || 'star',
         clothesColor: data.clothesColor || null,
@@ -1274,12 +1700,18 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
       if (!player.isPlaying || player.isBot) return;
       const nextId = normalizeMapId(data.mapId);
       if (nextId === map.id) return;
+      if (pendingInvite) clearPendingInvite('cancel');
+      if (race) endRace('map_change');
       applyMapConfig(nextId);
       generateObstacles();
       for (const id in players) {
         const p = players[id];
         if (!p?.isPlaying || !p.boat) continue;
         p.course = idleCourse();
+        if (p.bot) {
+          p.bot.mode = 'idle';
+          p.bot.inviteTargetId = null;
+        }
         const customization = p.boat.customization;
         const score = p.boat.score || 0;
         p.boat = createBoatAtAngle(p.playerAngle, customization, score);
@@ -1350,6 +1782,11 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
     }
     if (event === 'startCourse') {
       if (!player.isPlaying || !player.boat || player.boat.isSunk) return;
+      if (race?.entrants[playerId] || player.course?.mode === 'race') {
+        emit('courseError', { message: 'Finish or abandon the race first.' }, playerId);
+        return;
+      }
+      if (pendingInvite?.toId === playerId) clearPendingInvite('cancel');
       const courseId = data.courseId;
       const def = COURSE_DEFS[courseId];
       if (!def) return;
@@ -1372,6 +1809,8 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
           id: courseId,
           status: 'active',
           kind: 'ducks',
+          mode: 'solo',
+          raceId: null,
           ringOrder: targetIds,
           collected: new Set(),
           nextIndex: 0,
@@ -1398,6 +1837,8 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
         id: courseId,
         status: 'active',
         kind: 'rings',
+        mode: 'solo',
+        raceId: null,
         ringOrder,
         collected: null,
         nextIndex: 0,
@@ -1414,20 +1855,68 @@ export function createFountainSim({ onEmit = () => {}, mapId = 'paris_fountain' 
       }, playerId);
       return;
     }
+    if (event === 'acceptCourseInvite') {
+      if (player.isBot || !player.isPlaying) return;
+      if (!pendingInvite || pendingInvite.toId !== playerId) return;
+      if (data?.inviteId && data.inviteId !== pendingInvite.inviteId) return;
+      startRaceFromInvite(playerId);
+      return;
+    }
+    if (event === 'declineCourseInvite') {
+      if (player.isBot || !player.isPlaying) return;
+      if (!pendingInvite || pendingInvite.toId !== playerId) return;
+      if (data?.inviteId && data.inviteId !== pendingInvite.inviteId) return;
+      clearPendingInvite('decline');
+      emit('courseInviteExpired', { inviteId: data?.inviteId || null, declined: true }, playerId);
+      return;
+    }
     if (event === 'tagCourseTarget') {
       if (!player.isPlaying || !player.boat || player.boat.isSunk) return;
       advanceDuckCourse(playerId, data?.targetId);
       return;
     }
     if (event === 'abandonCourse') {
+      if (race?.humanId === playerId) {
+        // raceFinished drives the client HUD; skip courseAbandoned so it doesn't wipe the result toast
+        endRace('abandoned');
+        return;
+      }
       if (!player.course || player.course.status !== 'active') return;
       player.course = idleCourse();
       emit('courseAbandoned', {}, playerId);
       return;
     }
+    if (event === 'chatMessage') {
+      if (player.isBot || !player.isPlaying) return;
+      const text = sanitizeChatText(data?.text);
+      if (!text) return;
+      const last = player.lastChatAt ?? -Infinity;
+      if (simTime - last < CHAT_COOLDOWN) return;
+      player.lastChatAt = simTime;
+      emit('chatMessage', {
+        id: playerId,
+        name: playerDisplayName(player),
+        text,
+        at: Date.now(),
+      });
+      return;
+    }
     if (event === 'leaveGame') {
       if (!player.isPlaying) return;
       const wasHuman = !player.isBot;
+      if (pendingInvite && (pendingInvite.toId === playerId || pendingInvite.fromId === playerId)) {
+        clearPendingInvite('cancel');
+      }
+      if (race && (race.humanId === playerId || race.entrants[playerId])) {
+        if (race.humanId === playerId) endRace('left');
+        else {
+          delete race.entrants[playerId];
+          player.course = idleCourse();
+          if (player.bot) player.bot.mode = 'idle';
+          emitRaceProgress();
+          if (Object.keys(race.entrants).length <= 1) endRace('left');
+        }
+      }
       player.isPlaying = false;
       player.boat = null;
       emit('playerLeft', { id: playerId });

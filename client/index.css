@@ -844,9 +844,283 @@ body.is-touch-ui .escape-controls-panel.touch-only {
   margin-left: auto;
 }
 
+.hud-top-center {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  min-width: 0;
+  pointer-events: none;
+}
+
+.hud-top-center > * {
+  pointer-events: all;
+}
+
+.race-hud {
+  min-width: min(280px, 92vw);
+  max-width: 340px;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.race-hud[hidden] {
+  display: none !important;
+}
+
+.race-hud-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-family: var(--font-display);
+}
+
+.race-hud-name {
+  font-weight: 800;
+  font-size: 0.95rem;
+  color: var(--color-slate);
+}
+
+.race-hud-progress {
+  font-weight: 700;
+  font-size: 0.8rem;
+  color: var(--color-slate-light);
+}
+
+.race-hud-timer {
+  font-weight: 800;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+  color: #c4893a;
+}
+
+.race-hud-standings {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.race-hud-standings li {
+  display: grid;
+  grid-template-columns: 1.4rem 1fr auto;
+  gap: 8px;
+  align-items: center;
+  font-family: var(--font-body);
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--color-slate);
+}
+
+.race-hud-standings .place {
+  font-family: var(--font-display);
+  font-weight: 800;
+  color: var(--color-slate-light);
+}
+
+.race-hud-standings .status {
+  font-variant-numeric: tabular-nums;
+  color: var(--color-slate-light);
+  font-size: 0.78rem;
+}
+
+.race-hud-standings li.is-local {
+  color: #2e6b4a;
+}
+
+.race-hud-standings li.is-local .place {
+  color: #2e6b4a;
+}
+
+.course-invite-prompt {
+  min-width: min(300px, 92vw);
+  max-width: 360px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: center;
+}
+
+.course-invite-prompt[hidden] {
+  display: none !important;
+}
+
+.course-invite-text {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--color-slate);
+  line-height: 1.35;
+}
+
+.course-invite-text strong {
+  color: #2e6b4a;
+}
+
+.course-invite-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.course-invite-btn {
+  min-height: 40px;
+  padding: 8px 14px;
+  font-size: 0.85rem;
+}
+
+/* Full-screen course / race win fanfare (fixed overlay, above HUD) */
+.course-win-banner {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  background: radial-gradient(ellipse at center, rgba(255, 248, 230, 0.55) 0%, rgba(255, 248, 230, 0) 62%);
+  animation: course-win-fade 2.8s ease-out forwards;
+}
+
+.course-win-banner[hidden] {
+  display: none !important;
+}
+
+.course-win-text {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(2.6rem, 8vw, 4.5rem);
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  color: #2e6b4a;
+  text-align: center;
+  text-shadow:
+    0 2px 0 rgba(255, 248, 235, 0.95),
+    0 6px 24px rgba(46, 59, 78, 0.28);
+  animation: course-win-pop 2.8s cubic-bezier(0.22, 1.2, 0.36, 1) forwards;
+}
+
+@keyframes course-win-pop {
+  0% { opacity: 0; transform: scale(0.72) translateY(18px); }
+  18% { opacity: 1; transform: scale(1.06) translateY(0); }
+  55% { opacity: 1; transform: scale(1) translateY(0); }
+  100% { opacity: 0; transform: scale(1.04) translateY(-10px); }
+}
+
+@keyframes course-win-fade {
+  0%, 55% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
 .hud-bottom {
   align-items: flex-end;
   pointer-events: all;
+}
+
+/* Multiplayer chat — bottom-left glass panel */
+.multiplayer-chat {
+  position: absolute;
+  left: calc(24px + env(safe-area-inset-left, 0px));
+  bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+  width: min(320px, calc(100vw - 48px));
+  max-width: 340px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: all;
+  z-index: 6;
+}
+
+.multiplayer-chat[hidden] {
+  display: none !important;
+}
+
+.chat-log {
+  max-height: 140px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82rem;
+  line-height: 1.35;
+  color: var(--color-slate);
+  scrollbar-width: thin;
+}
+
+.chat-line {
+  word-break: break-word;
+}
+
+.chat-line .chat-name {
+  font-family: var(--font-display);
+  font-weight: 700;
+  color: #2e6b4a;
+  margin-right: 0.35em;
+}
+
+.chat-line.is-local .chat-name {
+  color: #3a6a9a;
+}
+
+.chat-line .chat-text {
+  color: var(--color-slate);
+}
+
+.chat-form {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.chat-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid rgba(46, 59, 78, 0.18);
+  border-radius: 10px;
+  padding: 7px 10px;
+  font-family: var(--font-body);
+  font-size: 0.85rem;
+  color: var(--color-slate);
+  background: rgba(255, 252, 245, 0.92);
+  outline: none;
+}
+
+.chat-input:focus {
+  border-color: rgba(46, 107, 74, 0.55);
+  box-shadow: 0 0 0 2px rgba(46, 107, 74, 0.12);
+}
+
+.chat-send {
+  padding: 7px 12px;
+  font-size: 0.8rem;
+  flex-shrink: 0;
+}
+
+body:not(.is-multiplayer) .chat-hint,
+body:not(.is-multiplayer) .chat-hint-divider {
+  display: none;
+}
+
+@media (max-width: 720px) {
+  .multiplayer-chat {
+    bottom: calc(120px + env(safe-area-inset-bottom, 0px));
+    width: min(280px, calc(100vw - 32px));
+  }
+
+  .chat-log {
+    max-height: 100px;
+  }
 }
 
 .camera-toggle-container.view-options {
@@ -998,6 +1272,22 @@ body.is-touch-ui .escape-controls-panel.touch-only {
   text-shadow:
     0 1px 0 rgba(255, 248, 235, 0.95),
     0 2px 8px rgba(46, 59, 78, 0.25);
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+  opacity: 1;
+  will-change: opacity, transform;
+}
+
+/* Duck stick-poke reaction */
+.duck-quack-popup {
+  font-family: var(--font-display);
+  font-size: 1.2rem;
+  font-weight: 800;
+  color: #6a8a3e;
+  text-shadow:
+    0 1px 0 rgba(255, 248, 235, 0.95),
+    0 2px 8px rgba(46, 59, 78, 0.22);
   white-space: nowrap;
   pointer-events: none;
   user-select: none;
@@ -1593,6 +1883,11 @@ body.is-touch-ui:has(#sink-screen.active) #mobile-controls {
 
   .hud-top-right {
     margin-left: 0;
+  }
+
+  .hud-top-center {
+    flex: 1 1 100%;
+    order: 3;
   }
 
   .glass-bar-container {

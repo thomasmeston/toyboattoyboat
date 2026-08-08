@@ -78,7 +78,7 @@ export function createFlagSymbolTexture(flagColor, flagSymbol = 'star', size = 6
 }
 
 // 1. Origami Paper Sailboat
-export function createClassicFoldBoat(hullColor, flagColor, flagSymbol = 'star') {
+export function createClassicFoldBoat(hullColor, flagColor, flagSymbol = 'star', _sailColor = '#f4efe4') {
   const group = new THREE.Group();
 
   // Create custom geometry for folded paper hull
@@ -189,7 +189,7 @@ export function createClassicFoldBoat(hullColor, flagColor, flagSymbol = 'star')
 }
 
 // 2. Cutter Rig Paper Sailboat
-export function createCutterBoat(hullColor, flagColor, flagSymbol = 'star') {
+export function createCutterBoat(hullColor, flagColor, flagSymbol = 'star', sailColor = '#f4efe4') {
   const group = new THREE.Group();
 
   // Create hull: flat, triangular bottom, slab-sided (origami style)
@@ -222,7 +222,7 @@ export function createCutterBoat(hullColor, flagColor, flagSymbol = 'star') {
   mainSailGeo.setAttribute('position', new THREE.BufferAttribute(mainSailVerts, 3));
   mainSailGeo.setIndex(mainSailIndices);
   mainSailGeo.computeVertexNormals();
-  const sailMat = createPaperMaterial(0xffffff); // White paper sail
+  const sailMat = createPaperMaterial(sailColor);
   const mainSail = new THREE.Mesh(mainSailGeo, sailMat);
   mainSail.castShadow = true;
   group.add(mainSail);
@@ -262,7 +262,7 @@ export function createCutterBoat(hullColor, flagColor, flagSymbol = 'star') {
 }
 
 // 3. Galleon Sailboat
-export function createGalleonBoat(hullColor, flagColor, flagSymbol = 'star') {
+export function createGalleonBoat(hullColor, flagColor, flagSymbol = 'star', sailColor = '#f4efe4') {
   const group = new THREE.Group();
 
   // Wide boxy paper folded hull
@@ -301,7 +301,7 @@ export function createGalleonBoat(hullColor, flagColor, flagSymbol = 'star') {
 
   // Square sails
   const squareSailGeo = new THREE.PlaneGeometry(1.2, 1.8);
-  const sailMat = createPaperMaterial(0xffffff);
+  const sailMat = createPaperMaterial(sailColor);
   
   const mainSail1 = new THREE.Mesh(squareSailGeo, sailMat);
   mainSail1.position.set(0, 1.8, 0.1);
@@ -455,12 +455,10 @@ export function createParkScenery(fountainRadius) {
   const group = new THREE.Group();
 
   // Fountain Outer Rim (thick paper polygon stone edge)
+  // Spans water disk edge (≈radius-2.2) out to the path; ShoreRim in MapScenery
+  // fills any flat gap under this raised lip.
   const rimOuter = fountainRadius + 3.8;
-  const rimGeo = new THREE.RingGeometry(fountainRadius, rimOuter, 32);
-  rimGeo.rotateX(-Math.PI / 2);
-  
-  // Extrude slightly to give it 3D depth like a raised cardstock rim
-  const rimMeshGeo = new THREE.TorusGeometry(fountainRadius + 1.9, 1.55, 4, 48);
+  const rimMeshGeo = new THREE.TorusGeometry(fountainRadius + 0.7, 2.9, 4, 48);
   rimMeshGeo.rotateX(Math.PI / 2);
   rimMeshGeo.scale(1, 0.4, 1); // squish vertically
   const rimMat = createPaperMaterial(PALETTE.fountainRim);
