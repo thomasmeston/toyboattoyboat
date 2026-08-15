@@ -1,0 +1,28 @@
+services:
+  tbtb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: toyboattoyboat
+    restart: unless-stopped
+    networks:
+      - traefik-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=reverse-proxy_default"
+      - "traefik.http.routers.tbtb.rule=Host(`tbtb.k-st.games`) || Host(`toyboat.k-st.games`)"
+      - "traefik.http.routers.tbtb.entrypoints=websecure"
+      - "traefik.http.routers.tbtb.tls.certresolver=le"
+      - "traefik.http.routers.tbtb.tls.domains[0].main=tbtb.k-st.games"
+      - "traefik.http.routers.tbtb.tls.domains[0].sans=toyboat.k-st.games"
+      - "traefik.http.services.tbtb.loadbalancer.server.port=3005"
+      - "traefik.http.routers.tbtb-http.rule=Host(`tbtb.k-st.games`) || Host(`toyboat.k-st.games`)"
+      - "traefik.http.routers.tbtb-http.entrypoints=web"
+      - "traefik.http.routers.tbtb-http.middlewares=https-redirect@file"
+      - "com.toyboattoyboat.description=ToyBoatToyBoat Game Server"
+      - "com.toyboattoyboat.version=1.0"
+
+networks:
+  traefik-net:
+    external: true
+    name: reverse-proxy_default

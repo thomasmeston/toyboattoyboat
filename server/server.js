@@ -2,7 +2,13 @@ import express from 'express';
 import { createServer } from 'http';
 import { Server } from 'socket.io';
 import cors from 'cors';
+import { fileURLToPath } from 'url';
+import { dirname, join } from 'path';
+import { existsSync } from 'fs';
 import { createFountainSim } from '../shared/fountainSim.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const clientDist = join(__dirname, '../client/dist');
 
 const app = express();
 app.use(cors());
@@ -11,10 +17,19 @@ app.get('/health', (req, res) => {
   res.send({ status: 'ok' });
 });
 
-// Game UI is the Vite client (dev: :5181). Socket server alone has no page at /.
-app.get('/', (req, res) => {
-  res.redirect(302, 'http://localhost:5181/');
-});
+if (existsSync(clientDist)) {
+  // Production: serve the built client from the same origin/port as the
+  // Socket.IO server so the client's same-origin fallback just works.
+  app.use(express.static(clientDist));
+  app.get('*', (req, res) => {
+    res.sendFile(join(clientDist, 'index.html'));
+  });
+} else {
+  // Dev: Game UI runs on Vite (:5181). Socket server alone has no page at /.
+  app.get('/', (req, res) => {
+    res.redirect(302, 'http://localhost:5181/');
+  });
+}
 
 const httpServer = createServer(app);
 const io = new Server(httpServer, {

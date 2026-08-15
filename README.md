@@ -151,6 +151,17 @@ A public server URL, for example:
 3. Paste the host’s server URL (or use `?server=https://…`).
 4. Customize → **Set Sail**. Everyone using the same server URL shares one lake.
 
+### Docker
+
+The included `Dockerfile` builds the client and runs the server in a single container, serving the built client and the Socket.IO server from the same origin/port (default `3005`). This is the simplest way to get HTTPS + WSS behind a reverse proxy — no separate static host or `VITE_SERVER_URL` needed, since the client falls back to `window.location.origin` when not on localhost.
+
+```bash
+docker build -t toyboattoyboat .
+docker run -p 3005:3005 toyboattoyboat
+```
+
+`docker-compose.yml` also includes Traefik labels for reverse-proxy routing (see this repo's own reverse-proxy setup for the network name / cert resolver conventions).
+
 ### Temporary host on your own PC (Cloudflare Tunnel)
 
 1. `npm run dev` (server on `:3005`).
